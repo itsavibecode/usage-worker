@@ -8,6 +8,15 @@
 // their type's mean finished lifespan, and sends a digest email via Resend
 // when at least one reminder applies — gated to at most one email per
 // MIN_DAYS_BETWEEN_EMAILS days so the user isn't spammed daily.
+//
+// v0.4.0: a product may carry `reminderDays`, an expected lifespan in days
+// that REPLACES its type's learned mean for that one product. It bypasses
+// MIN_FINISHED_PER_TYPE, so a type with no finished history can still warn.
+// Before this, a type with fewer than MIN_FINISHED_PER_TYPE finished products
+// had no mean and was therefore invisible to the reminder engine, which read
+// as "nothing is due" rather than "nothing is known" — the user ran out of
+// denture tablets with no warning. The 85% threshold and the on-hand
+// suppression both still apply on top of the override.
 
 const FIRESTORE_BASE = 'https://firestore.googleapis.com/v1';
 const IDENTITY_BASE = 'https://identitytoolkit.googleapis.com/v1';
@@ -17,6 +26,10 @@ const RESEND_BASE = 'https://api.resend.com';
 // in app.js, v0.10.0). Keeps the email and the in-app behavior consistent.
 const REMINDER_THRESHOLD = 0.85;
 const REMINDER_MAX = 10;
+// v0.4.0: how many finished products of a type it takes before the learned mean
+// is trusted. A product carrying its own `reminderDays` skips this gate, which
+// is the point of the field: before it, a type under this floor could never
+// warn at all.
 const MIN_FINISHED_PER_TYPE = 2;
 const MIN_DAYS_BETWEEN_EMAILS = 7;
 
@@ -243,13 +256,17 @@ function closestActives(products, limit) {
     if (!isActive(p)) continue;
     const dur = calcDuration(p);
     if (dur == null) continue;
-    const mean = meanByType.get(p.productType || '') ?? dur;
+    // v0.4.0: honour a manual expected lifespan here too, so a test email
+    // describes a product the same way the real digest would.
+    const manual = parseReminderDays(p.reminderDays);
+    const mean = manual != null ? manual : (meanByType.get(p.productType || '') ?? dur);
     out.push({
       product: p,
       currentDays: dur,
       meanDays: Math.round(mean),
       ratio: mean > 0 ? dur / mean : 0,
       pastDue: dur > mean,
+      manualInterval: manual != null,
     });
   }
   out.sort((a, b) => b.ratio - a.ratio);
@@ -259,7 +276,8 @@ function closestActives(products, limit) {
 // ═════════════════════════════════════════════════════════════════════
 // REMINDER MATH — mirrors computeReorderReminders in app.js (v0.10.0).
 // Filters favorites + inventory; computes mean finished lifespan per type;
-// surfaces actives at >= REMINDER_THRESHOLD of that mean.
+// surfaces actives at >= REMINDER_THRESHOLD of that mean, or of their own
+// `reminderDays` where one is set (v0.4.0, app v0.36.0).
 // ═════════════════════════════════════════════════════════════════════
 
 function isFavorite(p) { return p && p.favorite === true; }
@@ -281,6 +299,20 @@ function calcDuration(p) {
   const end = p.endDate ? parseLocalDate(p.endDate) : new Date();
   if (!end) return null;
   return Math.max(1, Math.round((end - start) / 86400000));
+}
+
+// v0.4.0: read a product's manual expected lifespan. Returns a positive number
+// of days, or null to mean "no override, use the learned type mean".
+// Blank, 0, negative and non-numeric all return null rather than 0, because a
+// 0-day lifespan would put every product permanently past due. The form stores
+// this as a trimmed string, and Firestore may hand it back as a number, so both
+// have to parse the same way. Byte-for-byte the same function as app.js
+// (v0.36.0) — the in-app panel and this email must never disagree.
+function parseReminderDays(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n;
 }
 
 function computeReminders(products) {
@@ -328,7 +360,12 @@ function computeReminders(products) {
     const k = p.productType || '';
     // v0.3.3: only suppress while a spare exists beyond this unit (>=2 on hand).
     if ((onHandByType.get(k) || 0) >= 2) continue;
-    const mean = meanLifespan.get(k);
+    // v0.4.0: a manual reminderDays replaces the type's learned mean for this
+    // product, and is the one path that does NOT require the type to have
+    // MIN_FINISHED_PER_TYPE finished products. Everything after this point is
+    // unchanged, so the 85% lead time is identical either way.
+    const manual = parseReminderDays(p.reminderDays);
+    const mean = manual != null ? manual : meanLifespan.get(k);
     if (mean == null) continue;
     const dur = calcDuration(p);
     if (dur == null) continue;
@@ -340,6 +377,9 @@ function computeReminders(products) {
       meanDays: Math.round(mean),
       ratio,
       pastDue: ratio >= 1,
+      // v0.4.0: so the email can say the figure was set by hand. "20d of ~60d
+      // avg" is a lie when there is no avg.
+      manualInterval: manual != null,
     });
   }
   out.sort((a, b) => b.ratio - a.ratio);
@@ -380,11 +420,27 @@ export function buildReminderEmail(reminders, opts = {}) {
     return d.toLocaleDateString('en-US', opts);
   };
 
+  // v0.4.0: a row whose figure came from a manual reminderDays must not be
+  // described as an average. When the type has no finished history there is no
+  // average, so "20d of ~60d avg" would be inventing one.
+  const anyManual = reminders.some((r) => r.manualInterval);
+  const allManual = anyManual && reminders.every((r) => r.manualInterval);
+  const basisPhrase = allManual
+    ? 'based on the expected lifespans you set'
+    : anyManual
+      ? 'based on your average lifespan history and the lifespans you set'
+      : 'based on your average lifespan history';
+
   const rows = reminders.map((r) => {
     const remaining = r.meanDays - r.currentDays;
     const status = r.pastDue
-      ? `${Math.abs(remaining)}d past avg`
+      ? (r.manualInterval ? `${Math.abs(remaining)}d over` : `${Math.abs(remaining)}d past avg`)
       : `~${remaining}d left`;
+    // v0.4.0: "of 60d expected" for a figure the user set, "of ~60d avg" for a
+    // learned one. Same shape either way, so the row reads the same length.
+    const basis = r.manualInterval
+      ? `${r.currentDays}d of ${r.meanDays}d expected`
+      : `${r.currentDays}d of ~${r.meanDays}d avg`;
     const name = r.product.productName || '(unnamed)';
     const type = r.product.productType || '';
 
@@ -399,7 +455,7 @@ export function buildReminderEmail(reminders, opts = {}) {
       finishLabel = formatFinishDate(finish);
     }
 
-    return { name, type, currentDays: r.currentDays, meanDays: r.meanDays, status, pastDue: r.pastDue, finishLabel };
+    return { name, type, currentDays: r.currentDays, meanDays: r.meanDays, status, pastDue: r.pastDue, finishLabel, basis, manualInterval: !!r.manualInterval };
   });
 
   const text = [
@@ -410,12 +466,15 @@ export function buildReminderEmail(reminders, opts = {}) {
          '']
       : []),
     n === 1
-      ? `One product is running low based on your average lifespan history:`
-      : `${n} products are running low based on your average lifespan history:`,
+      ? `One product is running low ${basisPhrase}:`
+      : `${n} products are running low ${basisPhrase}:`,
     '',
     ...rows.map((r) => {
       const finishPart = r.finishLabel ? ` · expected ${r.finishLabel}` : '';
-      return `• ${r.name}${r.type ? ' (' + r.type + ')' : ''}: ${r.currentDays}d of ~${r.meanDays}d avg — ${r.status}${finishPart}`;
+      // v0.4.0: tag the manual rows, so a digest holding both kinds shows which
+      // figure came from where.
+      const sourcePart = r.manualInterval ? ' · your own interval' : '';
+      return `• ${r.name}${r.type ? ' (' + r.type + ')' : ''}: ${r.basis} — ${r.status}${finishPart}${sourcePart}`;
     }),
     '',
     'Open the app to mark them finished or start a new bundle:',
@@ -440,14 +499,18 @@ export function buildReminderEmail(reminders, opts = {}) {
     </div>
     <div style="padding:16px 24px">
       <p style="margin:0 0 14px;font-size:14px;color:#6b7390;line-height:1.5">
-        Based on your average lifespan history for these product types, here's what to keep an eye on:
+        ${escapeHtml(allManual
+          ? 'Based on the lifespan you set for these products, here\'s what to keep an eye on:'
+          : anyManual
+            ? 'Based on your average lifespan history, and the lifespan you set for some of these, here\'s what to keep an eye on:'
+            : 'Based on your average lifespan history for these product types, here\'s what to keep an eye on:')}
       </p>
       <div style="display:grid;gap:8px">
         ${rows.map((r) => `
           <div style="border:1px solid #ecd9a9;border-radius:6px;padding:10px 14px;background:#fffdf6">
             <div style="font-weight:600;font-size:14px;margin-bottom:2px">${escapeHtml(r.name)}</div>
             <div style="font-size:12px;color:#6b7390;margin-bottom:6px">
-              ${escapeHtml(r.type)}${r.type ? ' · ' : ''}${r.currentDays}d of ~${r.meanDays}d avg
+              ${escapeHtml(r.type)}${r.type ? ' · ' : ''}${escapeHtml(r.basis)}
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
               <span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;
@@ -457,6 +520,7 @@ export function buildReminderEmail(reminders, opts = {}) {
                 ${escapeHtml(r.status)}
               </span>
               ${r.finishLabel ? `<span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:500;background:#eef3ff;color:#2b5fd9">${escapeHtml(r.pastDue ? 'was due ' + r.finishLabel : 'expected ' + r.finishLabel)}</span>` : ''}
+              ${r.manualInterval ? `<span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:500;background:#eef0f5;color:#4a5168">your own interval</span>` : ''}
             </div>
           </div>`).join('')}
       </div>
