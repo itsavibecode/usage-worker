@@ -15,8 +15,11 @@
 // Before this, a type with fewer than MIN_FINISHED_PER_TYPE finished products
 // had no mean and was therefore invisible to the reminder engine, which read
 // as "nothing is due" rather than "nothing is known" — the user ran out of
-// denture tablets with no warning. The 85% threshold and the on-hand
-// suppression both still apply on top of the override.
+// denture tablets with no warning. The 85% threshold and the spare rule both
+// still apply on top of the override.
+//
+// v0.4.1: only an unopened unit counts as a spare. Undoes v0.3.3, see
+// computeReminders.
 
 const FIRESTORE_BASE = 'https://firestore.googleapis.com/v1';
 const IDENTITY_BASE = 'https://identitytoolkit.googleapis.com/v1';
@@ -334,23 +337,15 @@ function computeReminders(products) {
     meanLifespan.set(k, mean);
   }
 
-  // v0.3.3: suppress a reorder reminder only while there's a spare beyond the
-  // unit running low — i.e. 2+ on-hand units of the type (active + inventory;
-  // finished don't count). Once you're down to your last unit (on-hand == 1),
-  // the reminder fires so you know to restock before you're empty.
-  //
-  // This refines v0.3.1, which suppressed whenever ANY inventory of the type
-  // existed. That silenced every type the user keeps a rolling backup of —
-  // permanently — so no reminder ever fired for their highest-turnover items.
-  // Counting on-hand units instead means the reminder returns as soon as the
-  // backup becomes the active one with nothing left behind it. Matched by
-  // productType (the category), consistent with how the whole reminder system
-  // groups.
-  const onHandByType = new Map();
+  // v0.4.1: a spare is an UNOPENED unit of the type, and having one keeps the
+  // reminder quiet. This is the v0.3.1 rule again. v0.3.3 counted open units as
+  // spares too (2+ on hand = quiet). For one open unit that gave exactly the
+  // same answer as before, so it never brought a reminder back; all it did was
+  // silence two open units that were both running out. Matched by productType,
+  // like the rest of the reminder system. Same rule as the app (v0.36.1).
+  const typesWithSpare = new Set();
   for (const p of products) {
-    if ((isActive(p) || isInventory(p)) && p.productType) {
-      onHandByType.set(p.productType, (onHandByType.get(p.productType) || 0) + 1);
-    }
+    if (isInventory(p) && p.productType) typesWithSpare.add(p.productType);
   }
 
   // For each active, check ratio against its type's mean.
@@ -358,8 +353,8 @@ function computeReminders(products) {
   for (const p of products) {
     if (!isActive(p)) continue;
     const k = p.productType || '';
-    // v0.3.3: only suppress while a spare exists beyond this unit (>=2 on hand).
-    if ((onHandByType.get(k) || 0) >= 2) continue;
+    // v0.4.1: an unopened spare exists, so there is nothing to reorder yet.
+    if (typesWithSpare.has(k)) continue;
     // v0.4.0: a manual reminderDays replaces the type's learned mean for this
     // product, and is the one path that does NOT require the type to have
     // MIN_FINISHED_PER_TYPE finished products. Everything after this point is

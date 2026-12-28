@@ -11,7 +11,7 @@ This is the email-reminders companion to the in-app reorder reminders panel — 
 - For each product type that has at least 2 finished products, computes the mean finished lifespan in days.
 - A product may instead carry its own `reminderDays`, an expected lifespan in days. Where it is set it **replaces** the type's learned mean for that one product, and it is the only path that bypasses the 2-finished floor, so a type with no history can still warn. Blank, `0` and anything non-numeric fall back to the learned mean.
 - Surfaces active products whose age-since-purchase is at or above 85% of whichever figure applies (`REMINDER_THRESHOLD = 0.85`). A product set to 60 days surfaces at 51, so there is lead time to reorder.
-- Suppressed while 2 or more units of the type are on hand (active + inventory). A manual `reminderDays` does **not** override that: a spare is still a reason to stay quiet.
+- Suppressed while an unopened spare of the type is in inventory. An open unit is not a spare, so two open units that are both running low still remind. A manual `reminderDays` does **not** override that: a spare is still a reason to stay quiet.
 - Sorts by ratio descending, caps at 10 reminders per email.
 - Rows built from a manual `reminderDays` are labelled as such in the email ("of 60d expected", plus a "your own interval" tag) rather than described as an average, since for those products no average exists.
 - Sends a single digest email via Resend, but only if the user has opted in (`reorderEmailsEnabled = true` on the prefs doc) and the last reminder email was at least 7 days ago.
